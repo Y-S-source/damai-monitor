@@ -211,6 +211,11 @@ let audioCtx = null; // iOS 需要用户手势后创建
 // iOS 检测
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// 微信/QQ 浏览器检测（这些浏览器屏蔽 URL scheme）
+const ua = navigator.userAgent.toLowerCase();
+const isWeixin = /micromessenger/.test(ua);
+const isQQ = /\bqq\b/.test(ua) && !/mqqbrowser/.test(ua);
+const isBlockedBrowser = isWeixin || isQQ;
 
 // ============ URL 解析 ============
 function extractItemId(url) {
@@ -325,24 +330,81 @@ function dismissAlert() {
   document.getElementById('alertOverlay').style.display = 'none';
 }
 
-function openDamaiApp() {
-  dismissAlert();
-  const scheme = 'damai://itemdetail?itemid=' + currentItemId;
-  const webUrl = 'https://m.damai.cn/damai/detail/item.html?itemId=' + currentItemId;
-
-  if (isIOS) {
-    // iOS: 尝试用 universal link 或 scheme
-    window.location.href = scheme;
-    // 如果没打开 APP，3秒后跳转网页版
-    setTimeout(function() {
-      window.location.href = webUrl;
-    }, 3000);
-  } else {
-    window.location.href = scheme;
-    setTimeout(function() {
-      window.location.href = webUrl;
-    }, 3000);
+function openDamaiApp(autoSilent) {
+  if (!autoSilent) {
+    dismissAlert();
   }
+  var itemId = currentItemId;
+
+  // 微信/QQ 内置浏览器：打开网页版 + 提示用户
+  if (isBlockedBrowser) {
+    var webUrl = 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId;
+    if (!autoSilent) {
+      document.getElementById('alertTitle').textContent = '请在浏览器中打开';
+      document.getElementById('alertBody').textContent = '微信/QQ内无法跳转大麦APP\n请点击右上角"在浏览器中打开"';
+      document.getElementById('alertOverlay').style.display = 'flex';
+    }
+    window.location.href = webUrl;
+    return;
+  }
+
+  // 多种 scheme 兜底
+  var schemes = [
+    'damai://itemdetail?itemid=' + itemId,
+    'tbopen://m.taobao.com/tbopen/index.html?action=ali.open.nav&module=detail&bootImage=0&source=damai&itemId=' + itemId,
+  ];
+  var webUrl = 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId;
+  var appOpened = false;
+
+  // 监听页面隐藏 → APP 成功打开
+  function onHidden() { appOpened = true; }
+  try {
+    document.addEventListener('visibilitychange', onHidden, { once: true });
+    document.addEventListener('webkitvisibilitychange', onHidden, { once: true });
+    document.addEventListener('pagehide', onHidden, { once: true });
+  } catch(e) {}
+
+  // iOS: 用隐藏 iframe 触发 scheme（比 location.href 更可靠）
+  if (isIOS) {
+    var iframe = document.createElement('iframe');
+    iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
+    iframe.src = schemes[0];
+    document.body.appendChild(iframe);
+    // 快速清理 iframe
+    setTimeout(function() {
+      try { if (iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch(e) {}
+    }, 200);
+    // 1.5秒后如果没跳转成功 → 网页版
+    setTimeout(function() {
+      if (!appOpened) {
+        window.location.href = webUrl;
+      }
+    }, 1500);
+  } else {
+    // Android: location.href 通常有效
+    window.location.href = schemes[0];
+    // 2秒 fallback
+    setTimeout(function() {
+      if (!appOpened) {
+        // 尝试第二个 scheme
+        window.location.href = schemes[1];
+        setTimeout(function() {
+          if (!appOpened) {
+            window.location.href = webUrl;
+          }
+        }, 1500);
+      }
+    }, 2000);
+  }
+
+  // 清理监听器（3.5s 后无论如何清理）
+  setTimeout(function() {
+    try {
+      document.removeEventListener('visibilitychange', onHidden);
+      document.removeEventListener('webkitvisibilitychange', onHidden);
+      document.removeEventListener('pagehide', onHidden);
+    } catch(e) {}
+  }, 3500);
 }
 
 // ============ 核心：调用代理 API ============
@@ -374,10 +436,10 @@ async function checkOnce(itemId) {
 
 function classifyStatus(status) {
   switch(status) {
-    case 1: return { label: '有票!', cls: 'ticket' };
-    case 0: return { label: '缺货', cls: 'warn' };
-    case 100: return { label: '仅APP可购', cls: 'warn' };
-    default: return { label: '未知', cls: 'warn' };
+    case 1: return { label: '有票!', cls: 'ticket', hasTicket: true };
+    case 100: return { label: '有票(APP)', cls: 'ticket', hasTicket: true };
+    case 0: return { label: '缺货', cls: 'warn', hasTicket: false };
+    default: return { label: '未知', cls: 'warn', hasTicket: false };
   }
 }
 
@@ -385,7 +447,7 @@ function updateStatusUI(data) {
   document.getElementById('infoName').textContent = data.itemName || (currentItemId || '--');
   document.getElementById('infoPrice').textContent = data.priceRange || '--';
   var status = classifyStatus(data.buyBtnStatus);
-  var color = data.buyBtnStatus === 1 ? 'var(--green)' :
+  var color = data.buyBtnStatus === 1 || data.buyBtnStatus === 100 ? 'var(--green)' :
               data.buyBtnStatus === 0 ? 'var(--accent)' :
               'var(--orange)';
   document.getElementById('infoBtn').innerHTML = '<span style="color:' + color + '">' + status.label + '</span>';
@@ -499,9 +561,10 @@ async function startMonitor() {
         var newSt = classifyStatus(data.buyBtnStatus);
         log('状态变化: ' + oldSt.label + ' → ' + newSt.label + ' [#' + checkCount + ']', 'ticket');
 
-        if (data.buyBtnStatus === 1) {
+        if (data.buyBtnStatus === 1 || data.buyBtnStatus === 100) {
+          var tip = data.buyBtnStatus === 100 ? '（仅限APP内购票）' : '';
           var priceInfo = currentPrice ? '(心仪价位: ¥' + currentPrice + ', ' + currentQty + '张)' : '';
-          showAlert(data.itemName, (data.itemName || '演出') + ' ' + priceInfo + '\n检测到有票，请立即抢购！');
+          showAlert(data.itemName, (data.itemName || '演出') + ' ' + tip + ' ' + priceInfo + '\n检测到有票，请立即抢购！');
           log('>>> 有票! ' + data.itemName + ' ' + priceInfo + ' <<<', 'ticket');
         }
       }
