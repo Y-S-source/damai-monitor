@@ -106,6 +106,21 @@ body{
 /* 配置行 */
 .config-hint{font-size:11px;color:var(--sub);margin-top:4px}
 .expand-btn{color:var(--blue);font-size:12px;cursor:pointer;text-decoration:none;margin-left:8px}
+.btn-jump{
+  flex:1;display:block;padding:12px;background:var(--accent);color:#fff;
+  border:none;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;
+  text-align:center;-webkit-user-select:none;user-select:none;
+  box-shadow:0 2px 8px rgba(255,45,85,.3);
+  animation:btnPulse 2s infinite;
+}
+.btn-jump:active{transform:scale(.96);opacity:.85}
+@keyframes btnPulse{0%,100%{box-shadow:0 2px 8px rgba(255,45,85,.3)}50%{box-shadow:0 2px 18px rgba(255,45,85,.5)}}
+.btn-copy{
+  padding:12px 16px;background:transparent;color:var(--blue);
+  border:1px solid var(--border);border-radius:10px;font-size:14px;cursor:pointer;
+  white-space:nowrap;-webkit-user-select:none;user-select:none;
+}
+.btn-copy:active{background:var(--bg)}
 </style>
 </head>
 <body>
@@ -161,6 +176,14 @@ body{
       <span style="font-size:13px;color:var(--sub)">声音提醒</span>
       <div class="toggle on" id="soundToggle" onclick="toggleSound()"></div>
     </div>
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button class="btn-jump" onclick="jumpToApp()" id="jumpBtn" title="跳转大麦APP购票页面">
+        一键跳转大麦APP
+      </button>
+      <button class="btn-copy" onclick="copyDamaiUrl()" id="copyBtn" title="复制链接到剪贴板">
+        复制链接
+      </button>
+    </div>
     <div style="margin-top:4px;font-size:11px;color:var(--sub)">
       心仪价位: <span id="prefPrice">--</span> | 数量: <span id="prefQty">--</span>
     </div>
@@ -189,7 +212,7 @@ body{
     <div class="alert-title" id="alertTitle">有票了！</div>
     <div class="alert-body" id="alertBody"></div>
     <button class="alert-btn" onclick="openDamaiApp()">打开大麦APP抢票</button>
-    <button style="display:block;width:100%;padding:12px;background:transparent;color:var(--sub);border:none;font-size:14px;margin-top:8px;cursor:pointer" onclick="dismissAlert()">关闭</button>
+    <button style="display:block;width:100%;padding:10px;background:transparent;color:var(--blue);border:1px solid var(--border);border-radius:10px;font-size:14px;margin-top:8px;cursor:pointer" onclick="copyDamaiUrl();dismissAlert()">复制链接（手动打开APP）</button>
   </div>
 </div>
 
@@ -330,81 +353,131 @@ function dismissAlert() {
   document.getElementById('alertOverlay').style.display = 'none';
 }
 
-function openDamaiApp(autoSilent) {
-  if (!autoSilent) {
-    dismissAlert();
-  }
-  var itemId = currentItemId;
+// ============ APP 跳转（多种策略） ============
+function getAppJumpUrls(itemId) {
+  return {
+    scheme: 'damai://itemdetail?itemid=' + itemId,
+    web: 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId,
+  };
+}
 
-  // 微信/QQ 内置浏览器：打开网页版 + 提示用户
+// 通过创建 <a> 标签并点击来触发（iOS 信任用户手势触发的导航）
+function clickScheme(schemeUrl) {
+  var a = document.createElement('a');
+  a.href = schemeUrl;
+  a.target = '_self';
+  a.style.cssText = 'display:none;';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function() {
+    try { if (a.parentNode) a.parentNode.removeChild(a); } catch(e) {}
+  }, 300);
+}
+
+// 一键跳转（从状态卡片按钮触发）
+function jumpToApp() {
+  if (!currentItemId) {
+    log('请先输入演出链接并开始监控', 'warn');
+    return;
+  }
+  var urls = getAppJumpUrls(currentItemId);
+  var appOpened = false;
+
   if (isBlockedBrowser) {
-    var webUrl = 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId;
-    if (!autoSilent) {
-      document.getElementById('alertTitle').textContent = '请在浏览器中打开';
-      document.getElementById('alertBody').textContent = '微信/QQ内无法跳转大麦APP\n请点击右上角"在浏览器中打开"';
-      document.getElementById('alertOverlay').style.display = 'flex';
-    }
-    window.location.href = webUrl;
+    document.getElementById('alertTitle').textContent = '请在浏览器中打开';
+    document.getElementById('alertBody').textContent = '微信/QQ内无法跳转大麦APP\n请点击右上角"在浏览器中打开"\n\n已复制链接到剪贴板';
+    document.getElementById('alertOverlay').style.display = 'flex';
+    window.location.href = urls.web;
+    copyToClipboard(urls.web);
     return;
   }
 
-  // 多种 scheme 兜底
-  var schemes = [
-    'damai://itemdetail?itemid=' + itemId,
-    'tbopen://m.taobao.com/tbopen/index.html?action=ali.open.nav&module=detail&bootImage=0&source=damai&itemId=' + itemId,
-  ];
-  var webUrl = 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId;
-  var appOpened = false;
-
-  // 监听页面隐藏 → APP 成功打开
   function onHidden() { appOpened = true; }
-  try {
-    document.addEventListener('visibilitychange', onHidden, { once: true });
-    document.addEventListener('webkitvisibilitychange', onHidden, { once: true });
-    document.addEventListener('pagehide', onHidden, { once: true });
-  } catch(e) {}
+  document.addEventListener('visibilitychange', onHidden, { once: true });
+  document.addEventListener('pagehide', onHidden, { once: true });
 
-  // iOS: 用隐藏 iframe 触发 scheme（比 location.href 更可靠）
-  if (isIOS) {
-    var iframe = document.createElement('iframe');
-    iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
-    iframe.src = schemes[0];
-    document.body.appendChild(iframe);
-    // 快速清理 iframe
-    setTimeout(function() {
-      try { if (iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch(e) {}
-    }, 200);
-    // 1.5秒后如果没跳转成功 → 网页版
-    setTimeout(function() {
-      if (!appOpened) {
-        window.location.href = webUrl;
-      }
-    }, 1500);
-  } else {
-    // Android: location.href 通常有效
-    window.location.href = schemes[0];
-    // 2秒 fallback
-    setTimeout(function() {
-      if (!appOpened) {
-        // 尝试第二个 scheme
-        window.location.href = schemes[1];
-        setTimeout(function() {
-          if (!appOpened) {
-            window.location.href = webUrl;
-          }
-        }, 1500);
-      }
-    }, 2000);
-  }
+  log('正在尝试打开大麦APP...', 'info');
 
-  // 清理监听器（3.5s 后无论如何清理）
+  // 策略1: <a> 标签点击（iOS Safari 最信任的跳转方式）
+  clickScheme(urls.scheme);
+
+  // 策略2: 600ms 后如果没成功，用 window.open（某些环境 a.click 不生效）
   setTimeout(function() {
-    try {
-      document.removeEventListener('visibilitychange', onHidden);
-      document.removeEventListener('webkitvisibilitychange', onHidden);
-      document.removeEventListener('pagehide', onHidden);
-    } catch(e) {}
+    if (!appOpened) {
+      try { window.open(urls.scheme, '_self'); } catch(e) {}
+    }
+  }, 600);
+
+  // 策略3: 2s 后 fallback — H5 URL 可能触发 iOS Universal Links
+  setTimeout(function() {
+    if (!appOpened) {
+      log('APP 未响应，正在跳转网页版...', 'warn');
+      window.location.href = urls.web;
+    }
+  }, 2000);
+
+  setTimeout(function() {
+    document.removeEventListener('visibilitychange', onHidden);
+    document.removeEventListener('pagehide', onHidden);
   }, 3500);
+}
+
+// 弹窗按钮调用
+function openDamaiApp(autoSilent) {
+  if (!autoSilent) dismissAlert();
+  jumpToApp();
+}
+
+// ============ 复制链接 ============
+function copyDamaiUrl() {
+  if (!currentItemId) {
+    log('请先输入演出链接并开始监控', 'warn');
+    return;
+  }
+  var url = 'https://m.damai.cn/damai/detail/item.html?itemId=' + currentItemId;
+  copyToClipboard(url);
+}
+
+function copyToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function() {
+      showCopyToast();
+    }).catch(function() {
+      fallbackCopy(text);
+    });
+  } else {
+    fallbackCopy(text);
+  }
+}
+
+function fallbackCopy(text) {
+  var ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try {
+    document.execCommand('copy');
+    showCopyToast();
+  } catch(e) {
+    log('复制失败，链接: ' + text, 'error');
+  }
+  document.body.removeChild(ta);
+}
+
+function showCopyToast() {
+  var toast = document.getElementById('copyToast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'copyToast';
+    toast.style.cssText = 'position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:10px 24px;border-radius:20px;font-size:14px;z-index:1000;transition:opacity .3s;pointer-events:none;white-space:nowrap';
+    document.body.appendChild(toast);
+  }
+  toast.textContent = '链接已复制，去大麦APP粘贴打开';
+  toast.style.opacity = '1';
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(function() { toast.style.opacity = '0'; }, 2500);
 }
 
 // ============ 核心：调用代理 API ============
