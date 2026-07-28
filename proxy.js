@@ -191,12 +191,90 @@ function serveStatic(res, filePath) {
   }
 }
 
+// ============ HTML 页面解析回退 ============
+async function fetchDamaiHtml(itemId) {
+  // 同时尝试 PC 和移动端页面
+  const urls = [
+    `https://detail.damai.cn/item.htm?id=${itemId}`,
+    `https://m.damai.cn/damai/detail/item.html?itemId=${itemId}`,
+  ];
+
+  for (const url of urls) {
+    try {
+      const res = await fetchUrl(url, {
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+      }, 10000);
+      const html = res.body;
+
+      // 尝试多种数据提取方式
+      // 方式1: 内嵌 JSON 对象 (旧版页面)
+      const btnMatch = html.match(/"buyBtnStatus"\s*:\s*(\d+)/);
+      const nameMatch = html.match(/"itemName"\s*:\s*"([^"]*)"/);
+      const priceMatch = html.match(/"priceRange"\s*:\s*"([^"]*)"|"itemPrcRange"\s*:\s*"([^"]*)"/);
+      const timeMatch = html.match(/"sellStartTime"\s*:\s*(\d+)/);
+      const textMatch = html.match(/"buyBtnText"\s*:\s*"([^"]*)"/);
+
+      if (btnMatch) {
+        return {
+          buyBtnStatus: parseInt(btnMatch[1]),
+          buyBtnText: textMatch ? textMatch[1] : '',
+          itemName: nameMatch ? nameMatch[1] : '',
+          priceRange: priceMatch ? (priceMatch[1] || priceMatch[2] || '') : '',
+          sellStartTime: timeMatch ? parseInt(timeMatch[1]) : 0,
+          itemStatus: '',
+        };
+      }
+
+      // 方式2: window.__INITIAL_STATE__ 或 __DATA__
+      const stateMatch = html.match(/window\.__(?:INITIAL_STATE|DATA|PRELOADED_STATE)__\s*=\s*({[\s\S]*?});/);
+      if (stateMatch) {
+        try {
+          const stateData = JSON.parse(stateMatch[1]);
+          const keys = ['buyBtnStatus', 'buyBtnText', 'itemStatus', 'sellStartTime', 'sellTimestamp', 'itemName', 'priceRange', 'itemPrcRange'];
+          const found = deepSearch(stateData, keys);
+          if (found.buyBtnStatus !== undefined) {
+            return {
+              buyBtnStatus: found.buyBtnStatus ?? null,
+              buyBtnText: found.buyBtnText || '',
+              itemName: found.itemName || '',
+              priceRange: found.priceRange || found.itemPrcRange || '',
+              sellStartTime: found.sellStartTime || found.sellTimestamp || 0,
+              itemStatus: found.itemStatus || '',
+            };
+          }
+        } catch {}
+      }
+
+      // 方式3: JSON-LD
+      const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+      if (ldMatch) {
+        try {
+          const ld = JSON.parse(ldMatch[1]);
+          if (ld.name) {
+            return {
+              buyBtnStatus: null,
+              buyBtnText: '',
+              itemName: ld.name || '',
+              priceRange: ld.offers?.price || '',
+              sellStartTime: 0,
+              itemStatus: '',
+            };
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  return null; // HTML 解析也失败了
+}
+
 // ============ HTTP 服务器 ============
 const server = http.createServer(async (req, res) => {
   // CORS
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '86400');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -211,16 +289,46 @@ const server = http.createServer(async (req, res) => {
     const itemId = parsed.searchParams.get('itemId');
     if (!itemId) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ error: '缺少 itemId 参数' }));
+      return res.end(JSON.stringify({ ok: false, error: '缺少 itemId 参数', errorType: 'param' }));
     }
 
+    const ts = Date.now();
+
+    // 策略1: mtop API
     try {
       const result = await fetchDamaiApi(itemId);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, ...result }));
-    } catch (e) {
-      res.writeHead(200, { 'Content-Type': 'application/json' }); // 始终 200，前端自己判断
-      res.end(JSON.stringify({ ok: false, error: e.message }));
+      res.end(JSON.stringify({ ok: true, ...result, source: 'api', ts }));
+      return;
+    } catch (apiErr) {
+      // API 失败 -> 尝试策略2: HTML 页面解析
+      try {
+        const htmlResult = await fetchDamaiHtml(itemId);
+        if (htmlResult) {
+          // HTML 解析成功，合并部分信息
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            ...htmlResult,
+            source: 'html',
+            ts,
+            _apiError: apiErr.message, // 保留 API 错误供调试
+          }));
+          return;
+        }
+      } catch {}
+
+      // 两种策略都失败 -> 返回详细错误
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: false,
+        error: apiErr.message || '检测失败',
+        errorType: apiErr.message.includes('Token') ? 'token' :
+                   apiErr.message.includes('timeout') ? 'network' :
+                   apiErr.message.includes('小二很忙') ? 'expired' : 'api',
+        itemId,
+        ts,
+      }));
     }
     return;
   }

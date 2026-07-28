@@ -368,6 +368,7 @@ async function checkOnce(itemId) {
     itemName: json.itemName || '',
     priceRange: json.priceRange || '',
     sellStartTime: json.sellStartTime || 0,
+    _source: json.source || '', // api / html
   };
 }
 
@@ -381,13 +382,32 @@ function classifyStatus(status) {
 }
 
 function updateStatusUI(data) {
-  document.getElementById('infoName').textContent = data.itemName || '--';
+  document.getElementById('infoName').textContent = data.itemName || (currentItemId || '--');
   document.getElementById('infoPrice').textContent = data.priceRange || '--';
   var status = classifyStatus(data.buyBtnStatus);
-  document.getElementById('infoBtn').innerHTML = '<span style="color:' + (data.buyBtnStatus === 1 ? 'var(--green)' : 'var(--accent)') + '">' + status.label + '</span>';
+  var color = data.buyBtnStatus === 1 ? 'var(--green)' :
+              data.buyBtnStatus === 0 ? 'var(--accent)' :
+              'var(--orange)';
+  document.getElementById('infoBtn').innerHTML = '<span style="color:' + color + '">' + status.label + '</span>';
   document.getElementById('infoCount').textContent = checkCount;
-  document.getElementById('prefPrice').textContent = '¥' + (currentPrice || '--');
+  document.getElementById('prefPrice').textContent = '¥' + (currentPrice || '未设');
   document.getElementById('prefQty').textContent = currentQty;
+}
+
+function updateStatusError(msg) {
+  // API 失败时也显示可用信息
+  document.getElementById('infoName').textContent = 'ID: ' + (currentItemId || '--');
+  document.getElementById('infoPrice').textContent = '--';
+  document.getElementById('infoBtn').innerHTML = '<span style="color:var(--orange);font-size:11px">' + escapeHtml(msg || '检测失败') + '</span>';
+  document.getElementById('infoCount').textContent = checkCount;
+  document.getElementById('prefPrice').textContent = '¥' + (currentPrice || '未设');
+  document.getElementById('prefQty').textContent = currentQty;
+}
+
+function escapeHtml(str) {
+  var d = document.createElement('div');
+  d.textContent = str;
+  return d.innerHTML;
 }
 
 function updateElapsed() {
@@ -454,9 +474,11 @@ async function startMonitor() {
     lastBtnStatus = data.buyBtnStatus;
     updateStatusUI(data);
     var st = classifyStatus(data.buyBtnStatus);
-    log('首次检测: ' + st.label + ' - ' + (data.itemName || '未知演出') + ' [#' + checkCount + ']');
+    var srcTag = data._source ? ' [' + data._source + ']' : '';
+    log('首次检测: ' + st.label + ' - ' + (data.itemName || 'ID:' + itemId) + srcTag + ' [#' + checkCount + ']');
     document.getElementById('connStatus').textContent = '监控中';
   } catch(e) {
+    updateStatusError(e.message);
     log('首次检测失败: ' + e.message, 'error');
     document.getElementById('connStatus').textContent = 'API异常';
     document.getElementById('statusDot').className = 'status-dot error';
@@ -486,9 +508,12 @@ async function startMonitor() {
 
       lastBtnStatus = data.buyBtnStatus;
     } catch(e) {
+      checkCount++; // 失败的也算一次检测
+      updateStatusError(e.message);
       log('检测异常 [#' + checkCount + ']: ' + e.message, 'error');
       document.getElementById('connStatus').textContent = '重试中...';
       document.getElementById('statusDot').className = 'status-dot error';
+      document.getElementById('infoCount').textContent = checkCount;
     }
   }, interval * 1000);
 }
