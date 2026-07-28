@@ -160,7 +160,33 @@ async function fetchDamaiApi(itemId) {
   try {
     const item = parsed.detailViewComponentMap?.item?.item || {};
     const itemBase = parsed.detailViewComponentMap?.item?.staticData?.itemBase || {};
+    const skuMap = parsed.detailViewComponentMap?.item?.skuMap || {};
+    const performBases = parsed.detailViewComponentMap?.item?.performBases || {};
+
     if (item.buyBtnStatus !== undefined) {
+      // 提取 sku 信息（用于生成 BP 链接）
+      let performId = null;
+      let skuList = [];
+      try {
+        // performBases.aggregations 包含场次信息
+        const aggs = performBases.aggregations || performBases.performList || [];
+        if (aggs.length > 0) {
+          performId = aggs[0].performId || aggs[0].id || null;
+        }
+        // skuMap 包含票档信息
+        const skuKeys = Object.keys(skuMap);
+        for (const key of skuKeys.slice(0, 10)) {
+          const sku = skuMap[key];
+          if (sku && sku.skuId) {
+            skuList.push({
+              skuId: sku.skuId,
+              price: sku.price || sku.priceName || '',
+              name: sku.priceName || sku.ticketName || '',
+            });
+          }
+        }
+      } catch {}
+
       found = {
         buyBtnStatus: parseInt(item.buyBtnStatus),
         buyBtnText: item.buyBtnText || '',
@@ -168,6 +194,8 @@ async function fetchDamaiApi(itemId) {
         priceRange: item.priceRange || '',
         sellStartTime: item.sellStartTime ? parseInt(item.sellStartTime) : 0,
         itemStatus: item.buyBtnText || '',
+        performId: performId,
+        skuList: skuList,
       };
     }
   } catch {}
@@ -184,6 +212,8 @@ async function fetchDamaiApi(itemId) {
     priceRange: found.priceRange || found.itemPrcRange || '',
     sellStartTime: found.sellStartTime || found.sellTimestamp || 0,
     itemStatus: found.itemStatus || '',
+    performId: found.performId || null,
+    skuList: found.skuList || [],
   };
 }
 
@@ -253,6 +283,8 @@ async function fetchDamaiHtml(itemId) {
           priceRange: priceMatch ? (priceMatch[1] || priceMatch[2] || '') : '',
           sellStartTime: timeMatch ? parseInt(timeMatch[1]) : 0,
           itemStatus: '',
+          performId: null,
+          skuList: [],
         };
       }
 
@@ -271,6 +303,8 @@ async function fetchDamaiHtml(itemId) {
               priceRange: found.priceRange || found.itemPrcRange || '',
               sellStartTime: found.sellStartTime || found.sellTimestamp || 0,
               itemStatus: found.itemStatus || '',
+              performId: null,
+              skuList: [],
             };
           }
         } catch {}
@@ -289,6 +323,8 @@ async function fetchDamaiHtml(itemId) {
               priceRange: ld.offers?.price || '',
               sellStartTime: 0,
               itemStatus: '',
+              performId: null,
+              skuList: [],
             };
           }
         } catch {}

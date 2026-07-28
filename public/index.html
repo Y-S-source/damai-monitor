@@ -230,6 +230,8 @@ let currentQty = 2;
 let alertItemName = '';
 let alertAppScheme = '';
 let audioCtx = null; // iOS 需要用户手势后创建
+let currentPerformId = null;
+let currentSkuList = [];
 
 // iOS 检测
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
@@ -354,10 +356,56 @@ function dismissAlert() {
 }
 
 // ============ APP 跳转（多种策略） ============
+function buildBPUrl(itemId, qty) {
+  // 大麦 BP 链接 = Buy Page，浏览器打开后大麦APP可能通过Universal Link拦截
+  var skuId = '';
+  if (currentSkuList.length > 0) {
+    // 如果用户指定了价位，尝试匹配
+    if (currentPrice) {
+      var targetPrice = parseFloat(currentPrice);
+      for (var i = 0; i < currentSkuList.length; i++) {
+        var sp = currentSkuList[i].price;
+        var spNum = parseFloat(String(sp).replace(/[^0-9.]/g, ''));
+        if (!isNaN(spNum) && Math.abs(spNum - targetPrice) < 1) {
+          skuId = currentSkuList[i].skuId;
+          break;
+        }
+      }
+    }
+    // 没匹配到就用第一个
+    if (!skuId && currentSkuList[0]) {
+      skuId = currentSkuList[0].skuId;
+    }
+  }
+  var buyParam = itemId + '_' + (qty || 1);
+  if (skuId) buyParam += '_' + skuId;
+  var exParams = encodeURIComponent(JSON.stringify({
+    channel: 'damai_app',
+    damai: '1',
+    umpChannel: '100031004',
+    subChannel: 'damai@damaih5_h5',
+    atomSplit: 1
+  }));
+  return 'https://m.damai.cn/app/dmfe/h5-ultron-buy/index.html?buyParam=' + buyParam +
+    '&buyNow=true&exParams=' + exParams + '&spm=a2o71.project.sku.dbuy';
+}
+
+function buildDetailUrl(itemId) {
+  return 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId;
+}
+
 function getAppJumpUrls(itemId) {
+  // 尝试多种 scheme 格式
+  var schemes = [
+    'damai://itemdetail?itemid=' + itemId,
+    'damai://V1/detail?itemId=' + itemId,
+    'damai://detail?itemId=' + itemId,
+    'damaiapp://itemdetail?itemid=' + itemId,
+  ];
   return {
-    scheme: 'damai://itemdetail?itemid=' + itemId,
-    web: 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId,
+    schemes: schemes,
+    bpUrl: buildBPUrl(itemId, currentQty || 1),
+    detailUrl: buildDetailUrl(itemId),
   };
 }
 
@@ -374,6 +422,14 @@ function clickScheme(schemeUrl) {
   }, 300);
 }
 
+// Android Intent URL
+function buildAndroidIntent(itemId) {
+  return 'intent://itemdetail?itemid=' + itemId +
+    '#Intent;scheme=damai;package=cn.damai;S.browser_fallback_url=' +
+    encodeURIComponent('https://m.damai.cn/damai/detail/item.html?itemId=' + itemId) +
+    ';end';
+}
+
 // 一键跳转（从状态卡片按钮触发）
 function jumpToApp() {
   if (!currentItemId) {
@@ -384,11 +440,7 @@ function jumpToApp() {
   var appOpened = false;
 
   if (isBlockedBrowser) {
-    document.getElementById('alertTitle').textContent = '请在浏览器中打开';
-    document.getElementById('alertBody').textContent = '微信/QQ内无法跳转大麦APP\n请点击右上角"在浏览器中打开"\n\n已复制链接到剪贴板';
-    document.getElementById('alertOverlay').style.display = 'flex';
-    window.location.href = urls.web;
-    copyToClipboard(urls.web);
+    showBlockedBrowserAlert(urls);
     return;
   }
 
@@ -397,29 +449,66 @@ function jumpToApp() {
   document.addEventListener('pagehide', onHidden, { once: true });
 
   log('正在尝试打开大麦APP...', 'info');
+  updateJumpBtn('尝试中...');
 
-  // 策略1: <a> 标签点击（iOS Safari 最信任的跳转方式）
-  clickScheme(urls.scheme);
+  // 策略1: <a> 标签点击（iOS Safari 最信任）
+  clickScheme(urls.schemes[0]);
 
-  // 策略2: 600ms 后如果没成功，用 window.open（某些环境 a.click 不生效）
+  // 策略2: 300ms 后尝试 window.open（某些环境有效）
   setTimeout(function() {
     if (!appOpened) {
-      try { window.open(urls.scheme, '_self'); } catch(e) {}
+      try { window.open(urls.schemes[1], '_blank'); } catch(e) {}
     }
-  }, 600);
+  }, 300);
 
-  // 策略3: 2s 后 fallback — H5 URL 可能触发 iOS Universal Links
+  // 策略3: 600ms 后 location.href 所有 scheme 依次试
+  var schemeIdx = 2;
+  var schemeInterval = setInterval(function() {
+    if (appOpened || schemeIdx >= urls.schemes.length) {
+      clearInterval(schemeInterval);
+      return;
+    }
+    try { window.location.href = urls.schemes[schemeIdx]; } catch(e) {}
+    schemeIdx++;
+  }, 200);
+
+  // 策略4 (Android): intent:// scheme
+  if (!isIOS) {
+    setTimeout(function() {
+      if (!appOpened) {
+        try { window.location.href = buildAndroidIntent(currentItemId); } catch(e) {}
+      }
+    }, 500);
+  }
+
+  // 策略5: 1.5s 后 fallback — BP链接（可能触发 Universal Links）
   setTimeout(function() {
+    clearInterval(schemeInterval);
     if (!appOpened) {
-      log('APP 未响应，正在跳转网页版...', 'warn');
-      window.location.href = urls.web;
+      log('URL Scheme 未生效，尝试 BP 链接...', 'warn');
+      window.location.href = urls.bpUrl;
     }
-  }, 2000);
+  }, 1500);
 
+  // 清理
   setTimeout(function() {
     document.removeEventListener('visibilitychange', onHidden);
     document.removeEventListener('pagehide', onHidden);
-  }, 3500);
+    updateJumpBtn('一键跳转大麦APP');
+  }, 4000);
+}
+
+function updateJumpBtn(text) {
+  var btn = document.getElementById('jumpBtn');
+  if (btn) btn.textContent = text;
+}
+
+function showBlockedBrowserAlert(urls) {
+  document.getElementById('alertTitle').textContent = '请在浏览器中打开';
+  document.getElementById('alertBody').textContent = '微信/QQ内无法跳转大麦APP\n已复制BP链接，请粘贴到系统浏览器打开';
+  document.getElementById('alertOverlay').style.display = 'flex';
+  window.location.href = urls.bpUrl;
+  copyToClipboard(urls.bpUrl);
 }
 
 // 弹窗按钮调用
@@ -434,7 +523,7 @@ function copyDamaiUrl() {
     log('请先输入演出链接并开始监控', 'warn');
     return;
   }
-  var url = 'https://m.damai.cn/damai/detail/item.html?itemId=' + currentItemId;
+  var url = buildBPUrl(currentItemId, currentQty || 1);
   copyToClipboard(url);
 }
 
@@ -503,7 +592,9 @@ async function checkOnce(itemId) {
     itemName: json.itemName || '',
     priceRange: json.priceRange || '',
     sellStartTime: json.sellStartTime || 0,
-    _source: json.source || '', // api / html
+    _source: json.source || '',
+    performId: json.performId || null,
+    skuList: json.skuList || [],
   };
 }
 
@@ -527,6 +618,9 @@ function updateStatusUI(data) {
   document.getElementById('infoCount').textContent = checkCount;
   document.getElementById('prefPrice').textContent = '¥' + (currentPrice || '未设');
   document.getElementById('prefQty').textContent = currentQty;
+  // 保存 sku 数据用于 BP 链接生成
+  if (data.performId) currentPerformId = data.performId;
+  if (data.skuList && data.skuList.length) currentSkuList = data.skuList;
 }
 
 function updateStatusError(msg) {
