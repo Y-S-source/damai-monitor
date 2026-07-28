@@ -1,0 +1,269 @@
+/**
+ * 大麦监控代理服务器
+ * - 零外部依赖，纯 Node.js 内置模块
+ * - 处理 mtop API 的 token 获取 + MD5 签名
+ * - 返回解析后的 JSON 给前端
+ * - 同时托管前端静态文件
+ *
+ * 启动: node proxy.js
+ * 部署: 上传到 Render / Vercel / 任何 Node.js 平台即可
+ */
+
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const PORT = process.env.PORT || 3000;
+const APP_KEY = '12574478';
+const API_PATH = '/h5/mtop.damai.item.detail.getdetail/1.2/';
+
+// ============ MIME types for static serving ============
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json',
+};
+
+// ============ HTTP fetch helper ============
+function fetchUrl(fullUrl, headers = {}, timeout = 15000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(fullUrl);
+    const mod = u.protocol === 'https:' ? https : http;
+    const opts = {
+      hostname: u.hostname,
+      port: u.port,
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/121.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/html, */*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        ...headers,
+      },
+      timeout,
+    };
+
+    const req = mod.request(opts, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf-8');
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body,
+          cookies: parseSetCookies(res.headers['set-cookie'] || []),
+        });
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.end();
+  });
+}
+
+function parseSetCookies(setCookieHeaders) {
+  const map = {};
+  for (const h of setCookieHeaders) {
+    const parts = h.split(';')[0].trim().split('=');
+    if (parts.length >= 2) map[parts[0].trim()] = parts.slice(1).join('=');
+  }
+  return map;
+}
+
+// ============ mtop API 签名 ============
+async function fetchDamaiApi(itemId) {
+  // Step 1: 首次请求获取 _m_h5_tk
+  const ts1 = String(Date.now());
+  const dataStr = JSON.stringify({ itemId });
+  const firstUrl = `https://mtop.damai.cn${API_PATH}?jsv=2.7.4&appKey=${APP_KEY}&t=${ts1}&sign=${'0'.repeat(32)}&api=mtop.damai.item.detail.getdetail&v=1.2&type=originaljson&dataType=json&data=${encodeURIComponent(dataStr)}`;
+
+  const res1 = await fetchUrl(firstUrl, {
+    Referer: `https://detail.damai.cn/item.htm?id=${itemId}`,
+    Origin: 'https://detail.damai.cn',
+  });
+
+  // 提取 token
+  let token = null;
+  const cookieStr = res1.cookies['_m_h5_tk'] || '';
+  const tokenMatch = cookieStr.match(/^([^_]+)_/);
+  if (tokenMatch) token = tokenMatch[1];
+
+  if (!token) {
+    throw new Error('无法获取 API Token（大麦可能限制了请求）');
+  }
+
+  // 构建完整 Cookie 字符串（必须传回所有 step1 下发的 cookie）
+  const allCookies = Object.entries(res1.cookies)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+
+  // Step 2: 用正确的签名再次请求
+  const ts2 = String(Date.now());
+  const sign = crypto.createHash('md5')
+    .update(`${token}&${ts2}&${APP_KEY}&${dataStr}`)
+    .digest('hex');
+
+  const secondUrl = `https://mtop.damai.cn${API_PATH}?jsv=2.7.4&appKey=${APP_KEY}&t=${ts2}&sign=${sign}&api=mtop.damai.item.detail.getdetail&v=1.2&type=originaljson&dataType=json&data=${encodeURIComponent(dataStr)}`;
+
+  const res2 = await fetchUrl(secondUrl, {
+    Referer: `https://detail.damai.cn/item.htm?id=${itemId}`,
+    Origin: 'https://detail.damai.cn',
+    Cookie: allCookies,
+  });
+
+  let data;
+  try {
+    data = JSON.parse(res2.body);
+  } catch {
+    throw new Error('API 返回格式异常');
+  }
+
+  // 解析结果
+  const retStr = JSON.stringify(data.ret || []);
+  if (!retStr.includes('SUCCESS')) {
+    const msg = data.ret ? data.ret.join(', ') : '未知错误';
+    throw new Error(`API 返回失败: ${msg}`);
+  }
+
+  const apiData = data.data || {};
+  if (apiData.errorMsg) {
+    throw new Error(`大麦: ${apiData.errorMsg}`);
+  }
+
+  // 递归搜索关键字段
+  const keys = [
+    'buyBtnStatus', 'buyBtnText', 'itemStatus',
+    'sellStartTime', 'sellTimestamp',
+    'itemName', 'priceRange', 'itemPrcRange',
+  ];
+  const found = deepSearch(apiData, keys);
+
+  return {
+    buyBtnStatus: found.buyBtnStatus ?? null,
+    buyBtnText: found.buyBtnText || '',
+    itemName: found.itemName || '',
+    priceRange: found.priceRange || found.itemPrcRange || '',
+    sellStartTime: found.sellStartTime || found.sellTimestamp || 0,
+    itemStatus: found.itemStatus || '',
+  };
+}
+
+function deepSearch(obj, targetKeys) {
+  const result = {};
+  function walk(o) {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) {
+      for (const item of o) walk(item);
+      return;
+    }
+    for (const [k, v] of Object.entries(o)) {
+      if (targetKeys.includes(k) && result[k] === undefined) {
+        result[k] = v;
+      }
+      if (typeof v === 'object' && v !== null) walk(v);
+    }
+  }
+  walk(obj);
+  return result;
+}
+
+// ============ 静态文件服务 ============
+function serveStatic(res, filePath) {
+  const fullPath = path.join(__dirname, 'public', filePath);
+  const ext = path.extname(fullPath);
+  const mime = MIME[ext] || 'application/octet-stream';
+
+  try {
+    const content = fs.readFileSync(fullPath);
+    res.writeHead(200, { 'Content-Type': mime });
+    res.end(content);
+  } catch {
+    res.writeHead(404);
+    res.end('Not Found');
+  }
+}
+
+// ============ HTTP 服务器 ============
+const server = http.createServer(async (req, res) => {
+  // CORS
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    return res.end();
+  }
+
+  const parsed = new URL(req.url, `http://localhost:${PORT}`);
+  const pathname = parsed.pathname;
+
+  // API: 检查余票
+  if (pathname === '/api/check') {
+    const itemId = parsed.searchParams.get('itemId');
+    if (!itemId) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: '缺少 itemId 参数' }));
+    }
+
+    try {
+      const result = await fetchDamaiApi(itemId);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, ...result }));
+    } catch (e) {
+      res.writeHead(200, { 'Content-Type': 'application/json' }); // 始终 200，前端自己判断
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+    return;
+  }
+
+  // API: 健康检查
+  if (pathname === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ status: 'ok', time: new Date().toISOString() }));
+  }
+
+  // 静态文件
+  if (pathname === '/' || pathname === '/index.html') {
+    return serveStatic(res, 'index.html');
+  }
+  if (pathname === '/manifest.json') {
+    return serveStatic(res, 'manifest.json');
+  }
+  if (pathname === '/sw.js') {
+    return serveStatic(res, 'sw.js');
+  }
+
+  // 404
+  res.writeHead(404);
+  res.end('Not Found');
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('========================================');
+  console.log('  大麦演唱会余票监控代理 v1.0');
+  console.log('========================================');
+  console.log(`  本机访问:  http://localhost:${PORT}`);
+  // 自动获取局域网 IP
+  const os = require('os');
+  const ifaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    for (const addr of addrs) {
+      if (addr.family === 'IPv4' && !addr.internal) {
+        console.log(`  手机访问:  http://${addr.address}:${PORT}`);
+      }
+    }
+  }
+  console.log('========================================');
+  console.log('  确保手机和电脑连接同一 WiFi');
+  console.log('  在手机浏览器输入上面的"手机访问"地址');
+  console.log('========================================');
+});
