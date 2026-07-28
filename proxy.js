@@ -17,7 +17,8 @@ const path = require('path');
 
 const PORT = process.env.PORT || 3000;
 const APP_KEY = '12574478';
-const API_PATH = '/h5/mtop.damai.item.detail.getdetail/1.2/';
+const API_PATH = '/h5/mtop.alibaba.damai.detail.getdetail/1.2/';
+const API_NAME = 'mtop.alibaba.damai.detail.getdetail';
 
 // ============ MIME types for static serving ============
 const MIME = {
@@ -42,8 +43,8 @@ function fetchUrl(fullUrl, headers = {}, timeout = 15000) {
       path: u.pathname + u.search,
       method: 'GET',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/121.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/html, */*',
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+        'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-CN,zh;q=0.9',
         ...headers,
       },
@@ -82,12 +83,14 @@ function parseSetCookies(setCookieHeaders) {
 async function fetchDamaiApi(itemId) {
   // Step 1: 首次请求获取 _m_h5_tk
   const ts1 = String(Date.now());
-  const dataStr = JSON.stringify({ itemId });
-  const firstUrl = `https://mtop.damai.cn${API_PATH}?jsv=2.7.4&appKey=${APP_KEY}&t=${ts1}&sign=${'0'.repeat(32)}&api=mtop.damai.item.detail.getdetail&v=1.2&type=originaljson&dataType=json&data=${encodeURIComponent(dataStr)}`;
+  const extraParams = '&H5Request=true&type=originaljson&dataType=json&forceAntiCreep=true&AntiCreep=true&useH5=true';
+  const dataObj = { itemId, platform: '8', comboChannel: '2', dmChannel: 'damai@damaih5_h5' };
+  const dataStr = JSON.stringify(dataObj);
+  const firstUrl = `https://mtop.damai.cn${API_PATH}?jsv=2.7.4&appKey=${APP_KEY}&t=${ts1}&sign=${'0'.repeat(32)}&api=${API_NAME}&v=1.2${extraParams}&data=${encodeURIComponent(dataStr)}`;
 
   const res1 = await fetchUrl(firstUrl, {
-    Referer: `https://detail.damai.cn/item.htm?id=${itemId}`,
-    Origin: 'https://detail.damai.cn',
+    Referer: 'https://m.damai.cn/',
+    Origin: 'https://m.damai.cn',
   });
 
   // 提取 token
@@ -111,11 +114,11 @@ async function fetchDamaiApi(itemId) {
     .update(`${token}&${ts2}&${APP_KEY}&${dataStr}`)
     .digest('hex');
 
-  const secondUrl = `https://mtop.damai.cn${API_PATH}?jsv=2.7.4&appKey=${APP_KEY}&t=${ts2}&sign=${sign}&api=mtop.damai.item.detail.getdetail&v=1.2&type=originaljson&dataType=json&data=${encodeURIComponent(dataStr)}`;
+  const secondUrl = `https://mtop.damai.cn${API_PATH}?jsv=2.7.4&appKey=${APP_KEY}&t=${ts2}&sign=${sign}&api=${API_NAME}&v=1.2${extraParams}&data=${encodeURIComponent(dataStr)}`;
 
   const res2 = await fetchUrl(secondUrl, {
-    Referer: `https://detail.damai.cn/item.htm?id=${itemId}`,
-    Origin: 'https://detail.damai.cn',
+    Referer: 'https://m.damai.cn/',
+    Origin: 'https://m.damai.cn',
     Cookie: allCookies,
   });
 
@@ -134,17 +137,45 @@ async function fetchDamaiApi(itemId) {
   }
 
   const apiData = data.data || {};
-  if (apiData.errorMsg) {
+
+  // 新版接口：result 是嵌套 JSON 字符串
+  let parsed = apiData;
+  if (apiData.result && typeof apiData.result === 'string') {
+    try { parsed = JSON.parse(apiData.result); } catch {}
+  }
+
+  if (apiData.errorMsg && !parsed.detailViewComponentMap) {
     throw new Error(`大麦: ${apiData.errorMsg}`);
   }
 
-  // 递归搜索关键字段
+  // 从新/旧两种结构中提取数据
+  let found = {};
   const keys = [
     'buyBtnStatus', 'buyBtnText', 'itemStatus',
     'sellStartTime', 'sellTimestamp',
     'itemName', 'priceRange', 'itemPrcRange',
   ];
-  const found = deepSearch(apiData, keys);
+
+  // 新版结构: detailViewComponentMap.item.item.*
+  try {
+    const item = parsed.detailViewComponentMap?.item?.item || {};
+    const itemBase = parsed.detailViewComponentMap?.item?.staticData?.itemBase || {};
+    if (item.buyBtnStatus !== undefined) {
+      found = {
+        buyBtnStatus: parseInt(item.buyBtnStatus),
+        buyBtnText: item.buyBtnText || '',
+        itemName: itemBase.itemName || '',
+        priceRange: item.priceRange || '',
+        sellStartTime: item.sellStartTime ? parseInt(item.sellStartTime) : 0,
+        itemStatus: item.buyBtnText || '',
+      };
+    }
+  } catch {}
+
+  // 回退：旧版 deepSearch
+  if (found.buyBtnStatus === undefined) {
+    found = deepSearch(apiData, keys);
+  }
 
   return {
     buyBtnStatus: found.buyBtnStatus ?? null,
