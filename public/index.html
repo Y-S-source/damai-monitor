@@ -121,6 +121,46 @@ body{
   white-space:nowrap;-webkit-user-select:none;user-select:none;
 }
 .btn-copy:active{background:var(--bg)}
+
+/* 跳转浮层 — 不离开当前页面，后台轮询 scheme + 用户手动点击按钮 */
+.jump-overlay{
+  position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.65);
+  z-index:1000;display:flex;align-items:center;justify-content:center;
+  animation:fadeIn .2s;
+}
+.jump-box{
+  background:#fff;border-radius:20px;padding:32px 24px;text-align:center;
+  max-width:340px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,.3);
+  animation:slideUp .3s;
+}
+.jump-spinner{
+  width:44px;height:44px;border:4px solid #f0f0f0;border-top:4px solid var(--accent);
+  border-radius:50%;margin:0 auto 16px;
+  animation:spin .8s linear infinite;
+}
+@keyframes spin{to{transform:rotate(360deg)}}
+.jump-title{font-size:18px;font-weight:700;margin-bottom:6px;color:var(--text)}
+.jump-sub{font-size:13px;color:var(--sub);margin-bottom:6px}
+.jump-status{font-size:12px;color:var(--orange);margin-bottom:16px;min-height:18px}
+.jump-btn-tap{
+  display:block;width:100%;padding:16px;background:var(--accent);color:#fff;
+  border:none;border-radius:12px;font-size:18px;font-weight:700;cursor:pointer;
+  margin-bottom:12px;animation:btnPulse 2s infinite;
+  -webkit-user-select:none;user-select:none;
+}
+.jump-btn-tap:active{transform:scale(.96);opacity:.85}
+.jump-btn-tap.hidden{display:none}
+.jump-btn-copy-link{
+  display:block;width:100%;padding:12px;background:transparent;color:var(--blue);
+  border:1px solid var(--border);border-radius:10px;font-size:14px;cursor:pointer;
+  margin-bottom:8px;
+}
+.jump-btn-copy-link:active{background:var(--bg)}
+.jump-btn-close{
+  display:block;width:100%;padding:10px;background:transparent;color:var(--sub);
+  border:none;font-size:13px;cursor:pointer;
+}
+.jump-btn-close:active{color:var(--text)}
 </style>
 </head>
 <body>
@@ -216,6 +256,23 @@ body{
   </div>
 </div>
 
+<!-- 跳转浮层 — 保持在当前页面，后台尝试所有 scheme，给用户可点击的大按钮 -->
+<div id="jumpOverlay" class="jump-overlay" style="display:none">
+  <div class="jump-box">
+    <div class="jump-spinner" id="jumpSpinner"></div>
+    <div class="jump-title" id="jumpTitle">正在打开大麦APP...</div>
+    <div class="jump-sub" id="jumpSub"></div>
+    <div class="jump-status" id="jumpStatus"></div>
+    <button class="jump-btn-tap hidden" id="jumpTapBtn" onclick="triggerSchemeViaUserTap()">
+      点击打开大麦APP
+    </button>
+    <button class="jump-btn-copy-link" onclick="jumpCopyAndClose()">
+      复制购票链接 → 手动粘贴到APP
+    </button>
+    <button class="jump-btn-close" onclick="closeJumpOverlay()">返回监控</button>
+  </div>
+</div>
+
 <script>
 // ============ 全局状态 ============
 let monitorTimer = null;
@@ -228,7 +285,6 @@ let currentItemId = null;
 let currentPrice = '';
 let currentQty = 2;
 let alertItemName = '';
-let alertAppScheme = '';
 let audioCtx = null; // iOS 需要用户手势后创建
 let currentPerformId = null;
 let currentSkuList = [];
@@ -269,10 +325,6 @@ function normalizeItemId(input) {
 
 function getMobileUrl(itemId) {
   return 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId;
-}
-
-function getAppScheme(itemId) {
-  return 'damai://itemdetail?itemid=' + itemId;
 }
 
 // ============ 日志 ============
@@ -340,7 +392,6 @@ function toggleSound() {
 // ============ 弹窗提醒（替代 Notification API） ============
 function showAlert(itemName, body) {
   alertItemName = itemName;
-  alertAppScheme = getAppScheme(currentItemId);
   document.getElementById('alertTitle').textContent = '有票了！';
   document.getElementById('alertBody').textContent = body;
   document.getElementById('alertOverlay').style.display = 'flex';
@@ -355,23 +406,28 @@ function dismissAlert() {
   document.getElementById('alertOverlay').style.display = 'none';
 }
 
-// ============ APP 跳转 — 核心原理 ============
-// 大麦的 Universal Link 是 https://m.damai.cn/damai/detail/item.html?itemId=XXX
-// iOS/Android 在浏览器中访问此链接，系统会自动唤起大麦APP（如果已安装）
-// BP链接(h5-ultron-buy)只能在APP内部打开，浏览器中必然显示"系统繁忙"
-// URL Scheme(damai://)被现代浏览器严格拦截，只能作为辅助尝试
+// ============ APP 跳转 - Jump Overlay 模式 ============
+// 核心思想：不离开当前页面！
+// - window.location.href 导航到详情页不会触发 Universal Link
+// - 用 iframe 后台轮询多个 scheme 格式
+// - 给用户一个可点击的大按钮（iOS 信任用户手势触发的 scheme）
+// - 自动复制 BP 链接到剪贴板作为兜底
+
+// 已知的大麦 scheme 格式（按成功率排序）
+function getSchemeList(itemId) {
+  return [
+    { name: '格式1', url: 'damai://itemdetail?itemid=' + itemId },
+    { name: '格式2', url: 'damai://item?id=' + itemId },
+    { name: '格式3', url: 'damai://show/' + itemId },
+    { name: '格式4', url: 'damai://detail?itemId=' + itemId },
+  ];
+}
 
 function getDetailUrl(itemId) {
   return 'https://m.damai.cn/damai/detail/item.html?itemId=' + itemId;
 }
 
-function getSchemeUrl(itemId) {
-  return 'damai://itemdetail?itemid=' + itemId;
-}
-
 function buildBPUrl(itemId, qty) {
-  // BP链接 = 大麦APP内购票直通页，只能在APP内部打开
-  // 浏览器中打开必然显示"系统繁忙"！
   var skuId = '';
   if (currentSkuList.length > 0) {
     if (currentPrice) {
@@ -389,90 +445,223 @@ function buildBPUrl(itemId, qty) {
   }
   var buyParam = itemId + '_' + (qty || 1);
   if (skuId) buyParam += '_' + skuId;
-  // exParams 只需 channel: damai_app，过多参数反而可能导致"系统繁忙"
-  var exParams = '%7B%22channel%22%3A%22damai_app%22%7D'; // {"channel":"damai_app"}
   return 'https://m.damai.cn/app/dmfe/h5-ultron-buy/index.html?buyParam=' + buyParam +
-    '&buyNow=true&exParams=' + exParams;
+    '&buyNow=true&exParams=%7B%22channel%22%3A%22damai_app%22%7D';
 }
 
-// ============ 一键跳转大麦APP ============
+// ===== Jump Overlay 管理 =====
+var jumpIntervals = [];
+var jumpAppOpened = false;
+var jumpTapBtnShown = false;
+
+function closeJumpOverlay() {
+  document.getElementById('jumpOverlay').style.display = 'none';
+  clearJumpTimers();
+  jumpAppOpened = false;
+  jumpTapBtnShown = false;
+}
+
+function clearJumpTimers() {
+  for (var i = 0; i < jumpIntervals.length; i++) {
+    clearInterval(jumpIntervals[i]);
+  }
+  jumpIntervals = [];
+}
+
+// 通过 iframe 尝试一个 scheme（不导航，不阻塞）
+function trySchemeViaIframe(schemeUrl) {
+  try {
+    var iframe = document.createElement('iframe');
+    iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
+    iframe.src = schemeUrl;
+    document.body.appendChild(iframe);
+    setTimeout(function() {
+      try { if (iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch(e) {}
+    }, 800);
+  } catch(e) {}
+}
+
+// 通�� <a> 标签点击触发（iOS 最信任用户手势发起的导航）
+function trySchemeViaAnchor(schemeUrl) {
+  try {
+    var a = document.createElement('a');
+    a.href = schemeUrl;
+    a.target = '_blank';
+    a.style.cssText = 'display:none;';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function() {
+      try { if (a.parentNode) a.parentNode.removeChild(a); } catch(e) {}
+    }, 500);
+  } catch(e) {}
+}
+
+// 用户手动点击大按钮 -> a-click 触发（最受信任的方式）
+function triggerSchemeViaUserTap() {
+  if (!currentItemId) return;
+  var schemes = getSchemeList(currentItemId);
+  jumpAppOpened = false;
+
+  // 立即尝试第一个 scheme（用户手势触发，信任度最高）
+  trySchemeViaAnchor(schemes[0].url);
+
+  document.getElementById('jumpStatus').textContent = '正在打开...如未跳转请稍等';
+
+  // 后台继续尝试其他 scheme
+  var idx = 1;
+  var timer = setInterval(function() {
+    if (jumpAppOpened || idx >= schemes.length) {
+      clearInterval(timer);
+      if (!jumpAppOpened) {
+        document.getElementById('jumpStatus').textContent = '请手动打开大麦APP，粘贴链接购票';
+      }
+      return;
+    }
+    trySchemeViaIframe(schemes[idx].url);
+    idx++;
+  }, 500);
+  jumpIntervals.push(timer);
+}
+
+// ===== 一键跳转（主入口） =====
 function jumpToApp() {
   if (!currentItemId) {
     log('请先输入演出链接并开始监控', 'warn');
     return;
   }
 
-  var detailUrl = getDetailUrl(currentItemId);
-  var schemeUrl = getSchemeUrl(currentItemId);
-  var bpUrl = buildBPUrl(currentItemId, currentQty || 1);
-
-  // 微信/QQ 浏览器：无法跳转APP，直接给出指引
+  // 微信/QQ 浏览器：无法跳转
   if (isBlockedBrowser) {
-    showBlockedBrowserAlert(detailUrl, bpUrl);
+    showBlockedBrowserOverlay();
     return;
   }
 
-  log('正在打开大麦APP...', 'info');
+  // 显示 Jump Overlay
+  var overlay = document.getElementById('jumpOverlay');
+  overlay.style.display = 'flex';
+  document.getElementById('jumpTitle').textContent = '正在打开大麦APP...';
+  document.getElementById('jumpSub').textContent = isIOS ? 'iOS' : 'Android';
+  document.getElementById('jumpStatus').textContent = '尝试唤起中...';
+  document.getElementById('jumpSpinner').style.display = 'block';
+  document.getElementById('jumpTapBtn').classList.add('hidden');
+  jumpTapBtnShown = false;
+
+  // 重置状态
+  clearJumpTimers();
+  jumpAppOpened = false;
   updateJumpBtn('打开中...');
 
-  // 核心策略：导航到详情页 URL（Universal Link）
-  // 这是 iOS/Android 官方推荐的 APP 唤起方式
-  // 详情页在浏览器中也能正常显示（不像BP链接会报"系统繁忙"）
-  try {
-    if (isIOS) {
-      // iOS: window.open 新窗口 + location.href，都尝试
-      // Universal Link 要求是顶层导航（top-level navigation）
-      window.location.href = detailUrl;
-    } else {
-      // Android: 尝试 intent:// scheme（成功率比 URL scheme 高）
-      var intentUrl = 'intent://damai/damai/detail/item.html?itemId=' + currentItemId +
-        '#Intent;scheme=https;package=cn.damai;S.browser_fallback_url=' +
-        encodeURIComponent(detailUrl) + ';end';
-      window.location.href = intentUrl;
-    }
-  } catch(e) {
-    // 如果上述方法失败，直接跳详情页
-    window.location.href = detailUrl;
-  }
-
-  // 同时异步尝试 damai:// scheme（低成功率，但不影响主流程）
-  setTimeout(function() {
-    try {
-      var iframe = document.createElement('iframe');
-      iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
-      iframe.src = schemeUrl;
-      document.body.appendChild(iframe);
-      setTimeout(function() {
-        try { if (iframe.parentNode) iframe.parentNode.removeChild(iframe); } catch(e) {}
-      }, 500);
-    } catch(e) {}
-  }, 100);
-
-  // 恢复按钮文字
-  setTimeout(function() {
-    updateJumpBtn('一键跳转大麦APP');
-  }, 2000);
-
-  // 保存 BP 链接到剪贴板（兜底：用户可以手动粘贴到APP）
+  // 预复制 BP 链接到剪贴板（兜底）
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(bpUrl);
+      navigator.clipboard.writeText(buildBPUrl(currentItemId, currentQty || 1));
     }
   } catch(e) {}
+
+  // 监听 APP 是否打开（页面隐藏 = APP 成功打开）
+  function onHidden() {
+    jumpAppOpened = true;
+    closeJumpOverlay();
+    log('大麦APP已成功打开！', 'ticket');
+    updateJumpBtn('一键跳转大麦APP');
+  }
+  try {
+    document.addEventListener('visibilitychange', onHidden, { once: true });
+    document.addEventListener('pagehide', onHidden, { once: true });
+  } catch(e) {}
+
+  var schemes = getSchemeList(currentItemId);
+
+  // iOS：a-click 先触发 + iframe 轮询
+  if (isIOS) {
+    // 第一轮：a-click（用户手势触发最可靠）
+    trySchemeViaAnchor(schemes[0].url);
+
+    // iframe 后台轮询后续格式
+    var iosIdx = 1;
+    var iosTimer = setInterval(function() {
+      if (jumpAppOpened || iosIdx >= schemes.length) {
+        clearInterval(iosTimer);
+        return;
+      }
+      trySchemeViaIframe(schemes[iosIdx].url);
+      document.getElementById('jumpStatus').textContent = '尝试 ' + schemes[iosIdx].name + '...';
+      iosIdx++;
+    }, 600);
+    jumpIntervals.push(iosTimer);
+  } else {
+    // Android：intent:// 先试 + iframe 轮询
+    var intentUrl = 'intent://itemdetail?itemid=' + currentItemId +
+      '#Intent;scheme=damai;package=cn.damai;end';
+    window.location.href = intentUrl;
+
+    var andIdx = 0;
+    var andTimer = setInterval(function() {
+      if (jumpAppOpened || andIdx >= schemes.length) {
+        clearInterval(andTimer);
+        return;
+      }
+      trySchemeViaIframe(schemes[andIdx].url);
+      document.getElementById('jumpStatus').textContent = '尝试 ' + schemes[andIdx].name + '...';
+      andIdx++;
+    }, 500);
+    jumpIntervals.push(andTimer);
+  }
+
+  // 2s 后显示"点击打开APP"按钮
+  setTimeout(function() {
+    if (!jumpAppOpened && document.getElementById('jumpOverlay').style.display !== 'none') {
+      jumpTapBtnShown = true;
+      document.getElementById('jumpSpinner').style.display = 'none';
+      document.getElementById('jumpTitle').textContent = '请点击下方按钮';
+      document.getElementById('jumpSub').textContent = '设备需手动确认打开APP';
+      document.getElementById('jumpStatus').textContent = '已尝试自动唤起，请点击';
+      document.getElementById('jumpTapBtn').classList.remove('hidden');
+    }
+  }, 2000);
+
+  // 4s 后最终提示
+  setTimeout(function() {
+    if (!jumpAppOpened && document.getElementById('jumpOverlay').style.display !== 'none') {
+      document.getElementById('jumpTitle').textContent = '未检测到APP';
+      document.getElementById('jumpSub').textContent = '请尝试以下方式';
+      document.getElementById('jumpStatus').textContent = 'BP链接已自动复制到剪贴板';
+      document.getElementById('jumpSpinner').style.display = 'none';
+      if (!jumpTapBtnShown) {
+        document.getElementById('jumpTapBtn').classList.remove('hidden');
+      }
+      updateJumpBtn('一键跳转大麦APP');
+    }
+  }, 4000);
+
+  // 10s 后清理
+  setTimeout(function() {
+    try {
+      document.removeEventListener('visibilitychange', onHidden);
+      document.removeEventListener('pagehide', onHidden);
+    } catch(e) {}
+    updateJumpBtn('一键跳转大麦APP');
+  }, 10000);
+}
+
+function showBlockedBrowserOverlay() {
+  var bpUrl = buildBPUrl(currentItemId, currentQty || 1);
+  copyToClipboard(bpUrl, 'BP链接已复制！请在系统浏览器中打开');
+  showAlert('微信/QQ内无法跳转',
+    '请点击右上角"在浏览器中打开"\n\n打开后再次点击"一键跳转"');
+}
+
+// Jump Overlay 复制并关闭
+function jumpCopyAndClose() {
+  var bpUrl = buildBPUrl(currentItemId, currentQty || 1);
+  copyToClipboard(bpUrl, '已复制！打开大麦APP -> 搜索框粘贴 -> 直达购票页');
+  closeJumpOverlay();
+  log('已复制BP链接，请手动粘贴到大麦APP', 'info');
 }
 
 function updateJumpBtn(text) {
   var btn = document.getElementById('jumpBtn');
   if (btn) btn.textContent = text;
-}
-
-function showBlockedBrowserAlert(detailUrl, bpUrl) {
-  document.getElementById('alertTitle').textContent = '请用系统浏览器打开';
-  document.getElementById('alertBody').textContent = '微信/QQ内无法跳转APP\n\n方案1：点击右上角"在浏览器中打开"\n方案2：复制BP链接，粘贴到大麦APP';
-  document.getElementById('alertOverlay').style.display = 'flex';
-  copyToClipboard(bpUrl);
-  // 在微信/QQ中打开详情页（用户手动在浏览器打开即可）
-  window.location.href = detailUrl;
 }
 
 // 弹窗按钮调用
@@ -488,7 +677,7 @@ function copyDamaiUrl() {
     return;
   }
   var url = buildBPUrl(currentItemId, currentQty || 1);
-  copyToClipboard(url, 'BP链接已复制！打开大麦APP → 搜索框粘贴 → 直达购票页');
+  copyToClipboard(url, 'BP链接已复制！打开大麦APP -> 搜索框粘贴 -> 直达购票页');
 }
 
 function copyToClipboard(text, toastMsg) {
